@@ -67,11 +67,16 @@ type FileReader struct {
 
 // refReadArgs builds the subcommand args to read path at fr.Ref for the
 // active VCS, plus the fallback executable name for the no-runner path.
-func (fr *FileReader) refReadArgs(path string) (args []string, fallbackBin string) {
+// The svn form validates path first: svn resolves absolute paths and URLs as
+// targets and would parse a leading '-' as an option.
+func (fr *FileReader) refReadArgs(path string) (args []string, fallbackBin string, err error) {
 	if fr.VCS == vcs.SVN {
-		return []string{"cat", "-r", fr.Ref, path}, "svn"
+		if err := vcs.CheckWorkingCopyPath(path); err != nil {
+			return nil, "", err
+		}
+		return []string{"cat", "-r", fr.Ref, "--", path}, "svn", nil
 	}
-	return []string{"-c", "core.quotepath=false", "show", "--end-of-options", fr.Ref + ":" + path}, "git"
+	return []string{"-c", "core.quotepath=false", "show", "--end-of-options", fr.Ref + ":" + path}, "git", nil
 }
 
 // Read returns the full content of a file path (relative to RepoDir),
@@ -129,7 +134,10 @@ func (fr *FileReader) readFromGitShow(parentCtx context.Context, path string) (s
 	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
-	args, fallbackBin := fr.refReadArgs(path)
+	args, fallbackBin, err := fr.refReadArgs(path)
+	if err != nil {
+		return "", fmt.Errorf("read %s@%s: %w", path, fr.Ref, err)
+	}
 	if fr.Runner != nil {
 		output, err := fr.Runner.Output(ctx, fr.RepoDir, args...)
 		if err != nil {
@@ -215,7 +223,10 @@ func (fr *FileReader) readLinesFromDisk(path string, startLine, maxLines int) ([
 }
 
 func (fr *FileReader) readLinesFromGitShow(ctx context.Context, path string, startLine, maxLines int) ([]string, int, error) {
-	args, fallbackBin := fr.refReadArgs(path)
+	args, fallbackBin, err := fr.refReadArgs(path)
+	if err != nil {
+		return nil, 0, fmt.Errorf("read %s@%s: %w", path, fr.Ref, err)
+	}
 
 	var collected []string
 	var totalLines int

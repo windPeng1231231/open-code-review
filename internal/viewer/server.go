@@ -54,8 +54,19 @@ func StartServer(addr string) error {
 	guarded := hostGuard(allowed, mux)
 
 	srv := &http.Server{
-		Addr:    addr,
-		Handler: guarded,
+		Addr:              addr,
+		Handler:           guarded,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// The viewer serves session records verbatim: reviewed source code, LLM
+	// request bodies and the LLM's analysis. It has no authentication, so a
+	// non-loopback bind hands that data to anyone who can reach the port.
+	if !isLoopbackBind(addr) {
+		fmt.Printf("\n[viewer] WARNING: listening on %s, which is not loopback-only.\n"+
+			"[viewer] The viewer has no authentication and serves reviewed source code and\n"+
+			"[viewer] LLM transcripts to anyone able to reach this address. Bind it to\n"+
+			"[viewer] localhost (the default) unless the port is protected by other means.\n", addr)
 	}
 
 	fmt.Printf("\nOpen browser: http://%s\n", addr)

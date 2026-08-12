@@ -50,8 +50,10 @@ concurrency:
 
 on:
   # Use pull_request_target instead of pull_request so that secrets are
-  # available even for PRs from forks. This is safe because OCR only reads
-  # the diff and does not execute any code from the PR.
+  # available even for PRs from forks. Because secrets are available, the job
+  # must never check out or execute the PR head: it checks out the trusted
+  # base commit and only fetches the PR head as git objects, which OCR reads
+  # through git to build the diff.
   pull_request_target:
     types: [opened]
 
@@ -66,41 +68,56 @@ jobs:
       image: node:20
     if: github.event_name == 'pull_request_target'
     steps:
-      - name: Checkout repository
+      # Check out the base commit, never the PR head: this job runs with
+      # secrets on a self-hosted runner, so files from an untrusted PR
+      # (.npmrc, package.json lifecycle scripts, .opencodereview/rule.json,
+      # ...) must not be read or executed by the steps below.
+      - name: Checkout base repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # Full history needed for merge-base diff
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
 
       - name: Mark repository as safe directory
-        run: git config --global --add safe.directory '*'
+        run: git config --global --add safe.directory "${GITHUB_WORKSPACE}"
 
       - name: Fetch PR head ref (ensures fork commits are available)
-        run: git fetch origin pull/${{ github.event.pull_request.number }}/head
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: git fetch origin "pull/${PR_NUMBER}/head"
 
       - name: Install OpenCodeReview
+        # Install from outside the workspace so that no PR-controlled .npmrc
+        # or package.json in the checkout can influence the install.
+        working-directory: /
         run: npm install -g @alibaba-group/open-code-review
 
       - name: Configure OCR
+        env:
+          OCR_LLM_URL: ${{ secrets.OCR_LLM_URL }}
+          OCR_LLM_AUTH_TOKEN: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
+          OCR_LLM_MODEL: ${{ secrets.OCR_LLM_MODEL }}
+          OCR_LLM_USE_ANTHROPIC: ${{ secrets.OCR_LLM_USE_ANTHROPIC }}
         run: |
-          ocr config set llm.url ${{ secrets.OCR_LLM_URL }}
-          ocr config set llm.auth_token ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          ocr config set llm.model ${{ secrets.OCR_LLM_MODEL }}
-          ocr config set llm.use_anthropic ${{ secrets.OCR_LLM_USE_ANTHROPIC }}
+          ocr config set llm.url "${OCR_LLM_URL}"
+          ocr config set llm.auth_token "${OCR_LLM_AUTH_TOKEN}"
+          ocr config set llm.model "${OCR_LLM_MODEL}"
+          ocr config set llm.use_anthropic "${OCR_LLM_USE_ANTHROPIC}"
           ocr config set llm.extra_body '{"enable_thinking": false}'
           ocr config set language English
 
       - name: Run OpenCodeReview
         id: review
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          BASE_REF="${{ github.event.pull_request.base.ref }}"
-          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
-
-          echo "Reviewing PR: ${HEAD_SHA} against origin/${BASE_REF}"
+          echo "Reviewing PR: ${HEAD_SHA} against ${BASE_SHA}"
 
           # Run OCR in range mode with JSON output
           ocr review \
-            --from "origin/${BASE_REF}" \
+            --from "${BASE_SHA}" \
             --to "${HEAD_SHA}" \
             --format json \
             > /tmp/ocr-result.json 2>/tmp/ocr-stderr.log || true

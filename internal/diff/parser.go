@@ -123,8 +123,15 @@ func finalizeDiff(ctx context.Context, d *model.Diff, repoDir string, ref string
 		var args []string
 		fallbackBin := "git"
 		if kind == vcs.SVN {
-			// svn cat -r REV <path>, path is working-copy-relative.
-			args = []string{"cat", "-r", ref, d.NewPath}
+			// svn cat -r REV -- <path>, path is working-copy-relative. The
+			// path comes from diff text, and svn would otherwise resolve it
+			// as an absolute path, a URL or an option.
+			if err := vcs.CheckWorkingCopyPath(d.NewPath); err != nil {
+				fmt.Fprintf(os.Stderr, "[ocr] WARNING: refusing to read file %s at revision %s: %v\n",
+					d.NewPath, ref, err)
+				return
+			}
+			args = []string{"cat", "-r", ref, "--", d.NewPath}
 			fallbackBin = "svn"
 		} else {
 			args = []string{"-c", "core.quotepath=false", "show", "--end-of-options", ref + ":" + d.NewPath}
