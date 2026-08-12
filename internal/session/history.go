@@ -5,6 +5,7 @@ package session
 
 import (
 	"fmt"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -120,7 +121,7 @@ func New(repoDir, gitBranch, model string, opts SessionOptions) *SessionHistory 
 
 	p, err := newJSONLWriter(sessionID, repoDir, gitBranch, model, opts)
 	if err != nil {
-		fmt.Printf("[ocr session] warning: failed to create session writer: %v\n", err)
+		fmt.Fprintf(os.Stderr, "[ocr session] warning: this run will not be recorded, failed to create session writer: %v\n", err)
 	} else {
 		sh.persist = p
 		p.WriteSessionStart(sh.StartTime)
@@ -281,6 +282,9 @@ func (tr *TaskRecord) SetResponse(resp *llm.ChatResponse, duration time.Duration
 // SetError records an error for this task record, writes an llm_error entry to
 // the JSONL stream, and increments the session-level LLM failure counter.
 func (tr *TaskRecord) SetError(err error, duration time.Duration) {
+	if err == nil {
+		err = fmt.Errorf("unknown error")
+	}
 	tr.Error = err.Error()
 	tr.Duration = duration
 

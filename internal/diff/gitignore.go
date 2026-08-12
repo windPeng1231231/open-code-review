@@ -10,7 +10,8 @@ func ExcludedDirs() []string {
 }
 
 // LoadGitignorePatterns reads and parses .gitignore patterns from the given
-// repository root. Returns nil if the file is missing or unreadable.
+// repository root. Returns nil if the file is missing, or nil plus a warning
+// on stdout if it exists but cannot be read.
 func LoadGitignorePatterns(repoDir string) []string {
 	stub := &Provider{repoDir: repoDir}
 	return stub.loadGitignorePatterns()

@@ -229,6 +229,25 @@ func TestSessionFilePermissions(t *testing.T) {
 	}
 }
 
+func TestWriteAfterCloseIsRecorded(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	jw, err := newJSONLWriter(generateUUID(), t.TempDir(), "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})
+	if err != nil {
+		t.Fatalf("newJSONLWriter: %v", err)
+	}
+	jw.WriteSessionStart(time.Now())
+	jw.flushAndClose()
+	if jw.writeErr != nil {
+		t.Fatalf("unexpected error for a healthy session: %v", jw.writeErr)
+	}
+
+	jw.WriteLLMError("foo.go", MainTask, 1, "boom", time.Second)
+	if jw.writeErr == nil {
+		t.Error("dropped record after close was not recorded as an error")
+	}
+}
+
 func TestSessionEndIncludesFailures(t *testing.T) {
 	repoDir := t.TempDir()
 	sh := New(repoDir, "main", "test-model", SessionOptions{ReviewMode: ReviewModeWorkspace})

@@ -244,7 +244,9 @@ func (fr *FileReader) readLinesFromGitShow(ctx context.Context, path string, sta
 
 	collected, totalLines, scanErr := scanLines(stdoutPipe, startLine, maxLines)
 	if scanErr != nil {
-		cmd.Process.Kill()
+		// Best effort: scanErr is the failure reported to the caller, and the
+		// process may already have exited on its own.
+		_ = cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
 

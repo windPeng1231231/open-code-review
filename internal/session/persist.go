@@ -29,6 +29,8 @@ type jsonlWriter struct {
 	file       *os.File
 	writer     *bufio.Writer
 	lastUUID   string // tracks chain of records via parentUuid
+	writeErr   error  // first persistence failure, if any
+	closed     bool
 }
 
 // newJSONLWriter creates and opens a new JSONL writer for the given session.
@@ -112,13 +114,53 @@ func (jw *jsonlWriter) open() error {
 }
 
 func (jw *jsonlWriter) writeRecordLocked(rec map[string]any) {
-	data, err := json.Marshal(rec)
-	if err != nil {
-		fmt.Printf("[ocr session] failed to marshal record: %v\n", err)
+	if jw.closed {
+		jw.noteErrLocked(fmt.Errorf("drop %v record: session file already closed", rec["type"]))
 		return
 	}
-	jw.writer.Write(data)
-	jw.writer.WriteByte('\n')
+	data, err := json.Marshal(rec)
+	if err != nil {
+		jw.noteErrLocked(fmt.Errorf("marshal %v record: %w", rec["type"], err))
+		return
+	}
+	if _, err := jw.writer.Write(data); err != nil {
+		jw.noteErrLocked(fmt.Errorf("write %v record: %w", rec["type"], err))
+		return
+	}
+	if err := jw.writer.WriteByte('\n'); err != nil {
+		jw.noteErrLocked(fmt.Errorf("write %v record terminator: %w", rec["type"], err))
+	}
+}
+
+// noteErrLocked remembers the first persistence failure and warns about it
+// once, so that a truncated session file is never mistaken for a complete one.
+// Warnings go to stderr to keep the tool's stdout output machine-readable.
+func (jw *jsonlWriter) noteErrLocked(err error) {
+	if jw.writeErr != nil {
+		return
+	}
+	jw.writeErr = err
+	fmt.Fprintf(os.Stderr, "[ocr session] warning: session recording is incomplete: %v\n", err)
+}
+
+// closeLocked flushes buffered records and closes the underlying file,
+// recording any failure so partial session files are reported. It is a no-op
+// once the writer has already been closed.
+func (jw *jsonlWriter) closeLocked() {
+	if jw.closed {
+		return
+	}
+	jw.closed = true
+	if jw.writer != nil {
+		if err := jw.writer.Flush(); err != nil {
+			jw.noteErrLocked(fmt.Errorf("flush session file: %w", err))
+		}
+	}
+	if jw.file != nil {
+		if err := jw.file.Close(); err != nil {
+			jw.noteErrLocked(fmt.Errorf("close session file: %w", err))
+		}
+	}
 }
 
 // WriteSessionStart writes the initial session_start record.
@@ -272,22 +314,11 @@ func (jw *jsonlWriter) WriteSessionEnd(duration time.Duration, filesReviewed []s
 	}
 	jw.writeRecordLocked(rec)
 	jw.lastUUID = uuid
-
-	if jw.writer != nil {
-		jw.writer.Flush()
-	}
-	if jw.file != nil {
-		jw.file.Close()
-	}
+	jw.closeLocked()
 }
 
 func (jw *jsonlWriter) flushAndClose() {
 	jw.mu.Lock()
 	defer jw.mu.Unlock()
-	if jw.writer != nil {
-		jw.writer.Flush()
-	}
-	if jw.file != nil {
-		jw.file.Close()
-	}
+	jw.closeLocked()
 }

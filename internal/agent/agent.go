@@ -394,6 +394,11 @@ func (a *Agent) dispatchSubtasks(ctx context.Context) ([]model.LlmComment, error
 
 	failed := atomic.LoadInt64(&a.subtaskFailed)
 	if failed > 0 && failed == dispatched {
+		// Cancellation (Ctrl-C, deadline) fails every subtask too; report the
+		// real cause instead of blaming the LLM configuration.
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("review cancelled after dispatching %d file(s): %w", dispatched, err)
+		}
 		return nil, fmt.Errorf("all %d file review(s) failed — check your LLM configuration and API key", dispatched)
 	}
 
