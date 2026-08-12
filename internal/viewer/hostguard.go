@@ -113,6 +113,20 @@ func splitBindHost(addr string) string {
 	return addr
 }
 
+// isLoopbackBind reports whether a listen address only accepts connections
+// from the local machine. A missing or wildcard host means every interface,
+// which is not loopback-only.
+func isLoopbackBind(addr string) bool {
+	host := strings.ToLower(strings.TrimSpace(splitBindHost(addr)))
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if host == "" {
+		return false
+	}
+	return isLoopbackHost(host)
+}
+
 // resolveAllowedHostsFromEnv reads the OCR_VIEWER_ALLOWED_HOSTS environment
 // variable and combines it with the bind host to produce the active allowlist.
 func resolveAllowedHostsFromEnv(bindAddr string) map[string]struct{} {

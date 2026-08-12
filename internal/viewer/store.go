@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/open-code-review/open-code-review/internal/pathutil"
 )
 
 // SessionsRoot returns the root directory where session JSONL files are stored.
@@ -21,6 +23,27 @@ func SessionsRoot() (string, error) {
 		return "", fmt.Errorf("resolve home dir: %w", err)
 	}
 	return filepath.Join(home, ".opencodereview", "sessions"), nil
+}
+
+// resolveUnderRoot joins the request-supplied path elements onto the sessions
+// root and fails unless the result stays inside it. Repo names and session IDs
+// reach the store straight from the viewer URL, so containment is enforced here
+// rather than relying only on the route's syntactic checks.
+func resolveUnderRoot(root string, elems ...string) (string, error) {
+	canonicalRoot, err := pathutil.CanonicalPath(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve sessions root: %w", err)
+	}
+	for _, e := range elems {
+		if e == "" || strings.ContainsAny(e, `/\`) || strings.ContainsRune(e, 0) {
+			return "", fmt.Errorf("invalid session path element %q", e)
+		}
+	}
+	path := filepath.Join(append([]string{canonicalRoot}, elems...)...)
+	if !pathutil.WithinBase(canonicalRoot, path) {
+		return "", fmt.Errorf("session path %q is outside the sessions directory", filepath.Join(elems...))
+	}
+	return path, nil
 }
 
 // RepoInfo represents a discovered repository from the sessions directory.
@@ -92,7 +115,10 @@ type SessionSummary struct {
 
 // ListSessions returns lightweight summaries for all sessions in a repo subdir.
 func ListSessions(root, encodedRepo string) ([]SessionSummary, error) {
-	repoDir := filepath.Join(root, encodedRepo)
+	repoDir, err := resolveUnderRoot(root, encodedRepo)
+	if err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(repoDir)
 	if err != nil {
 		return nil, fmt.Errorf("read repo dir: %w", err)
@@ -261,7 +287,10 @@ type ToolCallInfo struct {
 
 // LoadSession fully parses a JSONL file into a ViewSession.
 func LoadSession(root, encodedRepo, sessionID string) (*ViewSession, error) {
-	path := filepath.Join(root, encodedRepo, sessionID+".jsonl")
+	path, err := resolveUnderRoot(root, encodedRepo, sessionID+".jsonl")
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open session file: %w", err)
