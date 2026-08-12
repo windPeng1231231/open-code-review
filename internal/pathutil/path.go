@@ -15,6 +15,21 @@ func CanonicalPath(path string) (string, error) {
 	return filepath.EvalSymlinks(abs)
 }
 
+// Ext returns the lowercased extension of a slash-separated path, including
+// the leading dot. Dotfiles without a further extension (".gitignore") and
+// extensionless names return "".
+func Ext(path string) string {
+	basename := path
+	if idx := strings.LastIndex(path, "/"); idx >= 0 {
+		basename = path[idx+1:]
+	}
+	dot := strings.LastIndex(basename, ".")
+	if dot <= 0 {
+		return ""
+	}
+	return strings.ToLower(basename[dot:])
+}
+
 // WithinBase reports whether target is base itself or contained under base.
 func WithinBase(base, target string) bool {
 	rel, err := filepath.Rel(base, target)

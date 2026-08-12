@@ -6,6 +6,7 @@ import (
 
 	allowedext "github.com/open-code-review/open-code-review/internal/config/allowlist"
 	"github.com/open-code-review/open-code-review/internal/model"
+	"github.com/open-code-review/open-code-review/internal/pathutil"
 )
 
 // ExcludeReason / DiffPreview / DiffPreviewEntry are now type aliases of
@@ -44,7 +45,7 @@ func (a *Agent) whyExcluded(d model.Diff) ExcludeReason {
 		return ExcludeNone
 	}
 
-	ext := a.extFromPath(path)
+	ext := pathutil.Ext(path)
 	if ext != "" && !allowedext.IsAllowedExt(ext) {
 		return ExcludeExtension
 	}

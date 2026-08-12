@@ -53,3 +53,18 @@ func TestCanonicalPathResolvesSymlink(t *testing.T) {
 		t.Fatalf("CanonicalPath(%q) = %q, want %q", linkPath, got, want)
 	}
 }
+
+func TestExt(t *testing.T) {
+	cases := map[string]string{
+		"main.GO":             ".go",
+		"dir/sub/file.tar.gz": ".gz",
+		"dir.d/Makefile":      "",
+		".gitignore":          "",
+		"":                    "",
+	}
+	for path, want := range cases {
+		if got := Ext(path); got != want {
+			t.Errorf("Ext(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
