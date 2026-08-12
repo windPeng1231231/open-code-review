@@ -3,8 +3,6 @@ package llmloop
 import (
 	"context"
 	"fmt"
-	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/open-code-review/open-code-review/internal/llm"
@@ -39,17 +37,6 @@ type compressionJob struct {
 	rebuilt     []llm.Message
 	cancel      context.CancelFunc
 	snapshotLen int // message count when the snapshot was taken
-}
-
-// CountMessagesTokens returns the rough token count of msgs by summing the
-// per-message text token count. Exported because both review and scan top
-// layers may want it for pre-flight checks.
-func CountMessagesTokens(msgs []llm.Message) int {
-	var total int
-	for _, m := range msgs {
-		total += llm.CountTokens(m.ExtractText())
-	}
-	return total
 }
 
 // groupIntoRounds parses messages[start:] into logical
@@ -134,55 +121,6 @@ func partitionMessages(messages []llm.Message, maxTokens int, prevSummaryTokenEs
 	return result
 }
 
-// StripMarkdownFences removes ```json and ``` wrappers some models add
-// around structured outputs. Exposed so callers (e.g. agent's review-filter
-// post-step) that parse LLM JSON output can reuse the same heuristic.
-func StripMarkdownFences(s string) string { return stripMarkdownFences(s) }
-
-// stripMarkdownFences is the package-private workhorse used by the
-// internal compression code paths.
-func stripMarkdownFences(s string) string {
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "```") {
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = s[nl+1:]
-		} else {
-			s = strings.TrimPrefix(s, "```json")
-			s = strings.TrimPrefix(s, "```")
-		}
-	}
-	s = strings.TrimSpace(s)
-	if strings.HasSuffix(s, "```") {
-		s = strings.TrimSuffix(s, "```")
-		s = strings.TrimSpace(s)
-	}
-	return s
-}
-
-// buildMessageXML serializes msgs into the <message><content> form expected
-// by the MEMORY_COMPRESSION_TASK prompt template.
-func buildMessageXML(msgs []llm.Message) string {
-	var sb strings.Builder
-	for i, m := range msgs {
-		sb.WriteString(fmt.Sprintf("<message id=\"%d\" role=\"%s\">\n", i, m.Role))
-		sb.WriteString("    <content>\n")
-		sb.WriteString(fmt.Sprintf("      %s\n", m.ExtractText()))
-		sb.WriteString("    </content>\n")
-		sb.WriteString("</message>")
-		if i < len(msgs)-1 {
-			sb.WriteString("\n")
-		}
-	}
-	return sb.String()
-}
-
-// copyMessages creates a shallow copy of a message slice.
-func copyMessages(msgs []llm.Message) []llm.Message {
-	out := make([]llm.Message, len(msgs))
-	copy(out, msgs)
-	return out
-}
-
 // runCompression performs three-zone memory compression on the given
 // messages, summarizing the compress zone while preserving the active zone
 // intact. Returns rebuilt as [frozen] + [compressed_summary appended to
@@ -197,41 +135,26 @@ func (r *Runner) runCompression(ctx context.Context, msgs []llm.Message, filePat
 		return msgs, nil
 	}
 
-	contextXML := buildMessageXML(msgs[part.frozenEnd:part.compressEnd])
+	contextXML := llm.MessagesToXML(msgs[part.frozenEnd:part.compressEnd])
 
-	compressionMsgs := make([]llm.Message, 0, len(r.deps.Template.MemoryCompressionTask.Messages))
-	for _, m := range r.deps.Template.MemoryCompressionTask.Messages {
-		content := strings.ReplaceAll(m.Content, "{{context}}", contextXML)
-		compressionMsgs = append(compressionMsgs, llm.NewTextMessage(m.Role, content))
-	}
-
-	startTime := time.Now()
-	resp, err := r.deps.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
-		Model:     r.deps.Model,
-		Messages:  compressionMsgs,
-		MaxTokens: r.deps.Template.MaxTokens,
+	compressionMsgs := r.deps.Template.MemoryCompressionTask.Render(map[string]string{
+		"{{context}}": contextXML,
 	})
-	duration := time.Since(startTime)
 
-	fs := r.deps.Session.GetOrCreateFileSession(filePath)
-	rec := fs.AppendTaskRecord(session.MemoryCompressionTask, compressionMsgs)
+	resp, err := r.RunTask(ctx, TaskCall{
+		Type:     session.MemoryCompressionTask,
+		PathKey:  filePath,
+		Messages: compressionMsgs,
+	})
 	if err != nil {
-		rec.SetError(err, duration)
 		fmt.Fprintf(stdout.Writer(), "[ocr] Memory compression failed: %v\n", err)
 		// Return msgs unchanged: truncating to frozenEnd would discard all
 		// conversation context, which is worse than staying over the token
 		// limit temporarily.
 		return msgs, fmt.Errorf("memory compression: %w", err)
 	}
-	rec.SetResponse(resp, duration)
-	if resp.Usage != nil {
-		atomic.AddInt64(&r.totalInputTokens, resp.Usage.PromptTokens)
-		atomic.AddInt64(&r.totalOutputTokens, resp.Usage.CompletionTokens)
-		atomic.AddInt64(&r.totalCacheReadTokens, resp.Usage.CacheReadTokens)
-		atomic.AddInt64(&r.totalCacheWriteTokens, resp.Usage.CacheWriteTokens)
-	}
 
-	rawSummary := stripMarkdownFences(resp.Content())
+	rawSummary := llm.StripMarkdownFences(resp.Content())
 	if rawSummary == "" {
 		// Empty summary: keep the original conversation rather than dropping
 		// everything below the frozen zone.
@@ -254,7 +177,7 @@ func (r *Runner) runCompression(ctx context.Context, msgs []llm.Message, filePat
 
 // triggerAsyncCompression kicks off a background compression job.
 func (r *Runner) triggerAsyncCompression(ctx context.Context, messages []llm.Message, filePath string) {
-	msgSnapshot := copyMessages(messages)
+	msgSnapshot := llm.CopyMessages(messages)
 
 	asyncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
 

@@ -1206,32 +1206,7 @@ func (m providerTUIModel) viewModel(s *strings.Builder) {
 	s.WriteString(tuiTitleStyle.Render(fmt.Sprintf("  Select a model (%s)", m.modelProviderName())))
 	s.WriteString("\n\n")
 
-	models := m.models()
-	for i, model := range models {
-		cursor := "    "
-		if i == m.modelIdx {
-			cursor = "  " + tuiCursorStyle.Render(tuiCursor) + " "
-		}
-		if i == m.modelIdx {
-			s.WriteString(cursor + tuiSelectedItemStyle.Render(model))
-		} else {
-			s.WriteString(cursor + tuiItemStyle.Render(model))
-		}
-		s.WriteString("\n")
-	}
-
-	customIdx := len(models)
-	cursor := "    "
-	if m.modelIdx == customIdx {
-		cursor = "  " + tuiCursorStyle.Render(tuiCursor) + " "
-	}
-	customLabel := "Enter custom model name..."
-	if m.modelIdx == customIdx {
-		s.WriteString(cursor + tuiSelectedItemStyle.Render(customLabel))
-	} else {
-		s.WriteString(cursor + tuiDimStyle.Render(customLabel))
-	}
-	s.WriteString("\n")
+	writeModelList(s, m.models(), m.modelIdx)
 
 	if m.customModel {
 		s.WriteString("\n")
@@ -1242,6 +1217,25 @@ func (m providerTUIModel) viewModel(s *strings.Builder) {
 	s.WriteString("\n")
 	s.WriteString(tuiHelpStyle.Render("  ↑/↓ Select  Enter Confirm  Esc Back"))
 	s.WriteString("\n")
+}
+
+// writeModelList renders a model picker: every model followed by the
+// "custom model" entry, with selectedIdx highlighted (selectedIdx ==
+// len(models) selects the custom entry).
+func writeModelList(s *strings.Builder, models []string, selectedIdx int) {
+	writeItem := func(label string, selected bool, unselectedStyle lipgloss.Style) {
+		if selected {
+			s.WriteString("  " + tuiCursorStyle.Render(tuiCursor) + " " + tuiSelectedItemStyle.Render(label))
+		} else {
+			s.WriteString("    " + unselectedStyle.Render(label))
+		}
+		s.WriteString("\n")
+	}
+
+	for i, model := range models {
+		writeItem(model, i == selectedIdx, tuiItemStyle)
+	}
+	writeItem("Enter custom model name...", selectedIdx == len(models), tuiDimStyle)
 }
 
 func (m providerTUIModel) viewAPIKey(s *strings.Builder) {
@@ -1446,31 +1440,7 @@ func (m modelTUIModel) View() tea.View {
 	s.WriteString(tuiTitleStyle.Render(fmt.Sprintf("  Select a model (%s)", m.provider.DisplayName)))
 	s.WriteString("\n\n")
 
-	for i, model := range m.models {
-		cursor := "    "
-		if i == m.modelIdx {
-			cursor = "  " + tuiCursorStyle.Render(tuiCursor) + " "
-		}
-		if i == m.modelIdx {
-			s.WriteString(cursor + tuiSelectedItemStyle.Render(model))
-		} else {
-			s.WriteString(cursor + tuiItemStyle.Render(model))
-		}
-		s.WriteString("\n")
-	}
-
-	customIdx := len(m.models)
-	cursor := "    "
-	if m.modelIdx == customIdx {
-		cursor = "  " + tuiCursorStyle.Render(tuiCursor) + " "
-	}
-	customLabel := "Enter custom model name..."
-	if m.modelIdx == customIdx {
-		s.WriteString(cursor + tuiSelectedItemStyle.Render(customLabel))
-	} else {
-		s.WriteString(cursor + tuiDimStyle.Render(customLabel))
-	}
-	s.WriteString("\n")
+	writeModelList(&s, m.models, m.modelIdx)
 
 	if m.customModel {
 		s.WriteString("\n")

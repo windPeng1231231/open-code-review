@@ -318,12 +318,7 @@ func (a *Agent) injectDiffMap() {
 			m[d.NewPath] = d.Diff
 		}
 	}
-	dm := tool.NewDiffMap(m)
-	if p, ok := a.args.Tools.Get(tool.FileReadDiff.Name()); ok {
-		if frd, ok := p.(*tool.FileReadDiffProvider); ok {
-			frd.SetDiffMap(dm)
-		}
-	}
+	tool.InjectDiffMap(a.args.Tools, m)
 }
 
 // dispatchSubtasks runs the Plan + Main phases for each changed file concurrently.
@@ -447,31 +442,27 @@ func (a *Agent) executeSubtask(ctx context.Context, d model.Diff) error {
 		return fmt.Errorf("main_task.messages is empty in template")
 	}
 
-	rawMsgs := a.args.Template.MainTask.Messages
-	messages := make([]llm.Message, 0, len(rawMsgs))
-	for _, m := range rawMsgs {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{{current_system_date_time}}", a.currentDate)
-		content = strings.ReplaceAll(content, "{{current_file_path}}", newPath)
-		content = strings.ReplaceAll(content, "{{system_rule}}", rule)
-		content = strings.ReplaceAll(content, "{{change_files}}", changeFilesExcludingCurrent)
-		content = strings.ReplaceAll(content, "{{diff}}", d.Diff)
-		content = strings.ReplaceAll(content, "{{requirement_background}}", a.args.Background)
-		// Always substitute the {{plan_guidance}} token so the literal placeholder
-		// never leaks into the rendered prompt. When the plan phase produced no
-		// output, strip the surrounding "### Review Plan (Optional)\n…\n\n" wrapper
-		// (any language variant) so the LLM does not see a dangling section header.
-		// Strip MUST run before ReplaceAll: the regex requires the literal
-		// {{plan_guidance}} token to be present; if we replace first, the token
-		// is gone and the wrapper can't be matched.
-		if planResult == "" {
-			content = stripEmptyPlanBlock(content)
-		}
-		content = strings.ReplaceAll(content, "{{plan_guidance}}", planResult)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
+	// Always substitute the {{plan_guidance}} token so the literal placeholder
+	// never leaks into the rendered prompt. When the plan phase produced no
+	// output, strip the surrounding "### Review Plan (Optional)\n…\n\n" wrapper
+	// (any language variant) so the LLM does not see a dangling section header.
+	// Strip MUST run before rendering: the regex requires the literal
+	// {{plan_guidance}} token to be present.
+	mainTask := &a.args.Template.MainTask
+	if planResult == "" {
+		mainTask = mainTask.MapContent(stripEmptyPlanBlock)
 	}
+	messages := mainTask.Render(map[string]string{
+		"{{current_system_date_time}}": a.currentDate,
+		"{{current_file_path}}":        newPath,
+		"{{system_rule}}":              rule,
+		"{{change_files}}":             changeFilesExcludingCurrent,
+		"{{diff}}":                     d.Diff,
+		"{{requirement_background}}":   a.args.Background,
+		"{{plan_guidance}}":            planResult,
+	})
 
-	tokenCount := llmloop.CountMessagesTokens(messages)
+	tokenCount := llm.CountMessagesTokens(messages)
 	maxAllowed := a.args.Template.MaxTokens
 	tokenLimit := maxAllowed * 4 / 5 // 80% of MaxTokens
 	if tokenCount > tokenLimit {
@@ -511,39 +502,22 @@ func (a *Agent) executeReviewFilter(ctx context.Context, d model.Diff, newPath s
 		return
 	}
 
-	commentsJSON := buildFilterCommentsJSON(comments)
+	messages := ft.Render(map[string]string{
+		"{{path}}":     newPath,
+		"{{diff}}":     d.Diff,
+		"{{comments}}": buildFilterCommentsJSON(comments),
+	})
 
-	messages := make([]llm.Message, 0, len(ft.Messages))
-	for _, m := range ft.Messages {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{{path}}", newPath)
-		content = strings.ReplaceAll(content, "{{diff}}", d.Diff)
-		content = strings.ReplaceAll(content, "{{comments}}", commentsJSON)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
-
-	if ft.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Duration(ft.Timeout)*time.Second)
-		defer cancel()
-	}
-
-	fs := a.session.GetOrCreateFileSession(newPath)
-	rec := fs.AppendTaskRecord(session.ReviewFilterTask, messages)
-	startTime := time.Now()
-
-	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
-		Model:     a.args.Model,
-		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+	resp, err := a.runner.RunTask(ctx, llmloop.TaskCall{
+		Type:     session.ReviewFilterTask,
+		PathKey:  newPath,
+		Messages: messages,
+		Timeout:  ft.Timeout,
 	})
 	if err != nil {
-		rec.SetError(err, time.Since(startTime))
 		fmt.Fprintf(stdout.Writer(), "[ocr] Review filter failed for %s: %v\n", newPath, err)
 		return
 	}
-	rec.SetResponse(resp, time.Since(startTime))
-	a.runner.RecordUsage(resp.Usage)
 
 	indices := parseFilterResponse(resp.Content(), len(comments))
 	if len(indices) == 0 {
@@ -576,7 +550,7 @@ func buildFilterCommentsJSON(comments []model.LlmComment) string {
 // parseFilterResponse extracts comment indices from the LLM filter response.
 // Returns a set of 0-based indices. Invalid IDs or out-of-range indices are ignored.
 func parseFilterResponse(raw string, total int) map[int]struct{} {
-	raw = llmloop.StripMarkdownFences(raw)
+	raw = llm.StripMarkdownFences(raw)
 	var ids []string
 	if err := json.Unmarshal([]byte(raw), &ids); err != nil {
 		preview := raw
@@ -634,28 +608,9 @@ func (a *Agent) resolveSystemRule(path string) string {
 
 // filterLargeDiffs drops diffs whose diff content alone consumes more than 80% of MaxTokens.
 func (a *Agent) filterLargeDiffs(diffs []model.Diff) []model.Diff {
-	limit := a.args.Template.MaxTokens * 4 / 5
-	if limit <= 0 {
-		return diffs
-	}
-	var kept []model.Diff
-	skipped := 0
-
-	for _, d := range diffs {
-		tokens := llm.CountTokens(d.Diff)
-		if tokens > limit {
-			fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s (~%d tokens exceeds 80%% of max_tokens(%d))\n",
-				d.NewPath, tokens, a.args.Template.MaxTokens)
-			skipped++
-			continue
-		}
-		kept = append(kept, d)
-	}
-
-	if skipped > 0 {
-		fmt.Fprintf(stdout.Writer(), "[ocr] Pre-filtered %d file(s) exceeding 80%% of max_tokens\n", skipped)
-	}
-	return kept
+	return llmloop.FilterByTokenBudget(diffs, a.args.Template.MaxTokens,
+		func(d model.Diff) string { return d.NewPath },
+		func(d model.Diff) string { return d.Diff })
 }
 
 // countReviewable counts diffs that will survive all filters and are not pure deletions.
@@ -704,51 +659,27 @@ func (a *Agent) filterDiffs(diffs []model.Diff) []model.Diff {
 	return kept
 }
 
-// extFromPath returns the file extension with leading dot, lowercased.
-func (a *Agent) extFromPath(path string) string {
-	basename := path
-	if idx := strings.LastIndex(path, "/"); idx >= 0 {
-		basename = path[idx+1:]
-	}
-	dot := strings.LastIndex(basename, ".")
-	if dot <= 0 {
-		return ""
-	}
-	return strings.ToLower(basename[dot:])
-}
-
 // executePlanPhase runs the plan task for a single file, sending template messages
 // with resolved placeholders and collecting the LLM response as plan guidance.
 func (a *Agent) executePlanPhase(ctx context.Context, newPath, rawDiff, changeFiles, rule string) (string, error) {
-	pt := a.args.Template.PlanTask
-	messages := make([]llm.Message, 0, len(pt.Messages))
-	for _, m := range pt.Messages {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{{current_system_date_time}}", a.currentDate)
-		content = strings.ReplaceAll(content, "{{current_file_path}}", newPath)
-		content = strings.ReplaceAll(content, "{{system_rule}}", rule)
-		content = strings.ReplaceAll(content, "{{change_files}}", changeFiles)
-		content = strings.ReplaceAll(content, "{{diff}}", rawDiff)
-		content = strings.ReplaceAll(content, "{{requirement_background}}", a.args.Background)
-		content = strings.ReplaceAll(content, "{{plan_tools}}", formatToolDefs(a.args.PlanToolDefs))
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
+	messages := a.args.Template.PlanTask.Render(map[string]string{
+		"{{current_system_date_time}}": a.currentDate,
+		"{{current_file_path}}":        newPath,
+		"{{system_rule}}":              rule,
+		"{{change_files}}":             changeFiles,
+		"{{diff}}":                     rawDiff,
+		"{{requirement_background}}":   a.args.Background,
+		"{{plan_tools}}":               formatToolDefs(a.args.PlanToolDefs),
+	})
 
-	fs := a.session.GetOrCreateFileSession(newPath)
-	rec := fs.AppendTaskRecord(session.PlanTask, messages)
-	startTime := time.Now()
-
-	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
-		Model:     a.args.Model,
-		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+	resp, err := a.runner.RunTask(ctx, llmloop.TaskCall{
+		Type:     session.PlanTask,
+		PathKey:  newPath,
+		Messages: messages,
 	})
 	if err != nil {
-		rec.SetError(err, time.Since(startTime))
 		return "", fmt.Errorf("plan request: %w", err)
 	}
-	rec.SetResponse(resp, time.Since(startTime))
-	a.runner.RecordUsage(resp.Usage)
 	fmt.Fprintf(stdout.Writer(), "[ocr] Plan completed for %s\n", newPath)
 	return resp.Content(), nil
 }

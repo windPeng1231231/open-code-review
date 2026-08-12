@@ -40,6 +40,22 @@ func (p *FileReadDiffProvider) SetDiffMap(dm DiffMap) {
 	p.diffMap = dm
 }
 
+// InjectDiffMap installs a frozen DiffMap built from m on the registry's
+// file_read_diff provider, if that tool is registered. Must be called before
+// any concurrent access to the registry.
+func InjectDiffMap(reg *Registry, m map[string]string) {
+	if reg == nil {
+		return
+	}
+	p, ok := reg.Get(FileReadDiff.Name())
+	if !ok {
+		return
+	}
+	if frd, ok := p.(*FileReadDiffProvider); ok {
+		frd.SetDiffMap(NewDiffMap(m))
+	}
+}
+
 func (p *FileReadDiffProvider) Tool() Tool { return FileReadDiff }
 
 func (p *FileReadDiffProvider) Execute(_ context.Context, args map[string]any) (string, error) {

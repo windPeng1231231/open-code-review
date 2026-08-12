@@ -35,14 +35,11 @@ func ReLocateComment(
 		defer cancel()
 	}
 
-	messages := make([]llm.Message, 0, len(task.Messages))
-	for _, m := range task.Messages {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{diff}", d.Diff)
-		content = strings.ReplaceAll(content, "{existing_code}", cm.ExistingCode)
-		content = strings.ReplaceAll(content, "{suggestion_content}", cm.Content)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
+	messages := task.Render(map[string]string{
+		"{diff}":               d.Diff,
+		"{existing_code}":      cm.ExistingCode,
+		"{suggestion_content}": cm.Content,
+	})
 
 	resp, err := client.CompletionsWithCtx(ctx, llm.ChatRequest{
 		Model:     modelName,

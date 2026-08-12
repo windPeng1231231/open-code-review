@@ -179,11 +179,8 @@ func (r *Runner) RunPerFile(ctx context.Context, messages []llm.Message, newPath
 		totalTokens := int64(0)
 		if resp.Usage != nil {
 			totalTokens = resp.Usage.TotalTokens
-			atomic.AddInt64(&r.totalInputTokens, resp.Usage.PromptTokens)
-			atomic.AddInt64(&r.totalOutputTokens, resp.Usage.CompletionTokens)
-			atomic.AddInt64(&r.totalCacheReadTokens, resp.Usage.CacheReadTokens)
-			atomic.AddInt64(&r.totalCacheWriteTokens, resp.Usage.CacheWriteTokens)
 		}
+		r.RecordUsage(resp.Usage)
 		telemetry.RecordLLMRequest(ctx, r.deps.Model, duration, totalTokens, "ok")
 
 		content := resp.Content()
@@ -313,12 +310,7 @@ func (r *Runner) executeToolCall(ctx context.Context, newPath string, call llm.T
 							rlRec := fs.AppendTaskRecord(session.ReLocationTask, msgs)
 							if resp != nil {
 								rlRec.SetResponse(resp, time.Since(rlStart))
-								if resp.Usage != nil {
-									atomic.AddInt64(&r.totalInputTokens, resp.Usage.PromptTokens)
-									atomic.AddInt64(&r.totalOutputTokens, resp.Usage.CompletionTokens)
-									atomic.AddInt64(&r.totalCacheReadTokens, resp.Usage.CacheReadTokens)
-									atomic.AddInt64(&r.totalCacheWriteTokens, resp.Usage.CacheWriteTokens)
-								}
+								r.RecordUsage(resp.Usage)
 							} else {
 								rlRec.SetError(fmt.Errorf("re-location LLM call failed"), time.Since(rlStart))
 							}
@@ -385,12 +377,12 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 
 	r.tryApplyPendingCompression(messages)
 
-	tokenCount := CountMessagesTokens(*messages)
+	tokenCount := llm.CountMessagesTokens(*messages)
 
 	if tokenCount > warnLimit {
 		r.cancelPendingCompression()
 		*messages, _ = r.runCompression(ctx, *messages, filePath)
-		tokenCount = CountMessagesTokens(*messages)
+		tokenCount = llm.CountMessagesTokens(*messages)
 	}
 
 	if tokenCount > softLimit && r.pendingJob == nil {
@@ -407,13 +399,13 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 		*messages = append(*messages, llm.NewToolResultMessage(rs.ToolCallID, rs.Result))
 	}
 
-	finalCount := CountMessagesTokens(*messages)
+	finalCount := llm.CountMessagesTokens(*messages)
 	if finalCount > warnLimit {
 		r.cancelPendingCompression()
 		*messages, _ = r.runCompression(ctx, *messages, filePath)
 	}
 
-	return CountMessagesTokens(*messages) < warnLimit
+	return llm.CountMessagesTokens(*messages) < warnLimit
 }
 
 // lookupTool returns the provider for a given tool from the registry, or

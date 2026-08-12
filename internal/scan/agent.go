@@ -16,6 +16,7 @@ import (
 	"github.com/open-code-review/open-code-review/internal/llm"
 	"github.com/open-code-review/open-code-review/internal/llmloop"
 	"github.com/open-code-review/open-code-review/internal/model"
+	"github.com/open-code-review/open-code-review/internal/pathutil"
 	"github.com/open-code-review/open-code-review/internal/session"
 	"github.com/open-code-review/open-code-review/internal/stdout"
 	"github.com/open-code-review/open-code-review/internal/telemetry"
@@ -276,12 +277,7 @@ func (a *Agent) injectScanContentMap() {
 			m[it.Path] = it.Content
 		}
 	}
-	dm := tool.NewDiffMap(m)
-	if p, ok := a.args.Tools.Get(tool.FileReadDiff.Name()); ok {
-		if frd, ok := p.(*tool.FileReadDiffProvider); ok {
-			frd.SetDiffMap(dm)
-		}
-	}
+	tool.InjectDiffMap(a.args.Tools, m)
 }
 
 // filterScanItems drops items that should not be reviewed under the standard
@@ -310,26 +306,9 @@ func (a *Agent) filterScanItems(items []model.ScanItem) []model.ScanItem {
 
 // filterLargeScans drops items whose content exceeds 80% of MaxTokens.
 func (a *Agent) filterLargeScans(items []model.ScanItem) []model.ScanItem {
-	limit := a.args.Template.MaxTokens * 4 / 5
-	if limit <= 0 {
-		return items
-	}
-	var kept []model.ScanItem
-	skipped := 0
-	for _, it := range items {
-		tokens := llm.CountTokens(it.Content)
-		if tokens > limit {
-			fmt.Fprintf(stdout.Writer(), "[ocr] Skipping %s (~%d tokens exceeds 80%% of max_tokens(%d))\n",
-				it.Path, tokens, a.args.Template.MaxTokens)
-			skipped++
-			continue
-		}
-		kept = append(kept, it)
-	}
-	if skipped > 0 {
-		fmt.Fprintf(stdout.Writer(), "[ocr] Pre-filtered %d file(s) exceeding 80%% of max_tokens\n", skipped)
-	}
-	return kept
+	return llmloop.FilterByTokenBudget(items, a.args.Template.MaxTokens,
+		func(it model.ScanItem) string { return it.Path },
+		func(it model.ScanItem) string { return it.Content })
 }
 
 // whyExcluded mirrors agent.whyExcluded but for ScanItem inputs.
@@ -341,7 +320,7 @@ func (a *Agent) whyExcluded(it model.ScanItem) model.ExcludeReason {
 	if a.args.FileFilter != nil && a.args.FileFilter.IsUserExcluded(path) {
 		return model.ExcludeUserRule
 	}
-	ext := extFromPath(path)
+	ext := pathutil.Ext(path)
 	if ext != "" && !allowedext.IsAllowedExt(ext) {
 		return model.ExcludeExtension
 	}
@@ -352,18 +331,6 @@ func (a *Agent) whyExcluded(it model.ScanItem) model.ExcludeReason {
 		return model.ExcludeDefaultPath
 	}
 	return model.ExcludeNone
-}
-
-func extFromPath(path string) string {
-	basename := path
-	if idx := strings.LastIndex(path, "/"); idx >= 0 {
-		basename = path[idx+1:]
-	}
-	dot := strings.LastIndex(basename, ".")
-	if dot <= 0 {
-		return ""
-	}
-	return strings.ToLower(basename[dot:])
 }
 
 // dispatchSubtasks groups items into batches per the configured strategy,
@@ -539,7 +506,7 @@ func (a *Agent) executeSubtask(ctx context.Context, it model.ScanItem) error {
 
 	messages := a.renderMessages(it, rule, planGuidance)
 
-	tokenCount := llmloop.CountMessagesTokens(messages)
+	tokenCount := llm.CountMessagesTokens(messages)
 	maxAllowed := a.args.Template.MaxTokens
 	tokenLimit := maxAllowed * 4 / 5
 	if tokenCount > tokenLimit {
@@ -568,35 +535,22 @@ func (a *Agent) maybeRunPlan(ctx context.Context, it model.ScanItem, rule string
 	if !a.planEnabled() {
 		return noPlan
 	}
-	pt := a.args.Template.PlanTask
+	messages := a.args.Template.PlanTask.Render(map[string]string{
+		"{{current_system_date_time}}": a.currentDate,
+		"{{current_file_path}}":        it.Path,
+		"{{system_rule}}":              rule,
+		"{{file_content}}":             it.Content,
+	})
 
-	// Render plan messages.
-	messages := make([]llm.Message, 0, len(pt.Messages))
-	for _, m := range pt.Messages {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{{current_system_date_time}}", a.currentDate)
-		content = strings.ReplaceAll(content, "{{current_file_path}}", it.Path)
-		content = strings.ReplaceAll(content, "{{system_rule}}", rule)
-		content = strings.ReplaceAll(content, "{{file_content}}", it.Content)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
-
-	fs := a.session.GetOrCreateFileSession(it.Path)
-	rec := fs.AppendTaskRecord(session.PlanTask, messages)
-	startTime := time.Now()
-
-	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
-		Model:     a.args.Model,
-		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+	resp, err := a.runner.RunTask(ctx, llmloop.TaskCall{
+		Type:     session.PlanTask,
+		PathKey:  it.Path,
+		Messages: messages,
 	})
 	if err != nil {
-		rec.SetError(err, time.Since(startTime))
 		fmt.Fprintf(stdout.Writer(), "[ocr] scan plan failed for %s: %v (falling back to plan-less)\n", it.Path, err)
 		return noPlan
 	}
-	rec.SetResponse(resp, time.Since(startTime))
-	a.runner.RecordUsage(resp.Usage)
 
 	guidance := formatPlanGuidance(resp.Content())
 	if guidance == "" {
@@ -612,7 +566,6 @@ func (a *Agent) maybeRunProjectSummary(ctx context.Context, comments []model.Llm
 	if !a.summaryEnabled() {
 		return
 	}
-	pt := a.args.Template.ProjectSummaryTask
 	if len(comments) == 0 {
 		return
 	}
@@ -622,36 +575,24 @@ func (a *Agent) maybeRunProjectSummary(ctx context.Context, comments []model.Llm
 	for _, c := range comments {
 		fileSet[c.Path] = struct{}{}
 	}
-	payload := buildSummaryCommentsList(comments)
+	messages := a.args.Template.ProjectSummaryTask.Render(map[string]string{
+		"{{comment_count}}": fmt.Sprintf("%d", len(comments)),
+		"{{file_count}}":    fmt.Sprintf("%d", len(fileSet)),
+		"{{all_comments}}":  buildSummaryCommentsList(comments),
+	})
 
-	messages := make([]llm.Message, 0, len(pt.Messages))
-	for _, m := range pt.Messages {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{{comment_count}}", fmt.Sprintf("%d", len(comments)))
-		content = strings.ReplaceAll(content, "{{file_count}}", fmt.Sprintf("%d", len(fileSet)))
-		content = strings.ReplaceAll(content, "{{all_comments}}", payload)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
-
-	const pathKey = "__scan_project_summary__"
-	fs := a.session.GetOrCreateFileSession(pathKey)
-	rec := fs.AppendTaskRecord(session.MemoryCompressionTask, messages) // reuse existing task type
-	startTime := time.Now()
-
-	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
-		Model:     a.args.Model,
-		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+	// Reuse the memory-compression task type; there is no scan-specific one.
+	resp, err := a.runner.RunTask(ctx, llmloop.TaskCall{
+		Type:     session.MemoryCompressionTask,
+		PathKey:  "__scan_project_summary__",
+		Messages: messages,
 	})
 	if err != nil {
-		rec.SetError(err, time.Since(startTime))
 		fmt.Fprintf(stdout.Writer(), "[ocr] scan project summary failed: %v\n", err)
 		return
 	}
-	rec.SetResponse(resp, time.Since(startTime))
-	a.runner.RecordUsage(resp.Usage)
 
-	body := strings.TrimSpace(llmloop.StripMarkdownFences(resp.Content()))
+	body := strings.TrimSpace(llm.StripMarkdownFences(resp.Content()))
 	if body == "" {
 		return
 	}
@@ -699,32 +640,22 @@ func (a *Agent) maybeRunDedup(ctx context.Context, batchIdx, batchStart int) {
 		return
 	}
 
-	payload := buildDedupCommentsJSON(batchComments)
-	messages := make([]llm.Message, 0, len(dt.Messages))
-	for _, m := range dt.Messages {
-		content := strings.ReplaceAll(m.Content, "{{batch_comments}}", payload)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
+	messages := dt.Render(map[string]string{
+		"{{batch_comments}}": buildDedupCommentsJSON(batchComments),
+	})
 
 	// Use a synthetic file path keyed by batch index so the session JSONL
-	// keeps dedup records distinct from per-file plan/main records.
-	pathKey := fmt.Sprintf("__scan_dedup_batch_%d__", batchIdx)
-	fs := a.session.GetOrCreateFileSession(pathKey)
-	rec := fs.AppendTaskRecord(session.MemoryCompressionTask, messages) // reuse existing task type; no scan-specific type to invent
-	startTime := time.Now()
-
-	resp, err := a.args.LLMClient.CompletionsWithCtx(ctx, llm.ChatRequest{
-		Model:     a.args.Model,
-		Messages:  messages,
-		MaxTokens: a.args.Template.MaxTokens,
+	// keeps dedup records distinct from per-file plan/main records, and reuse
+	// the memory-compression task type; there is no scan-specific one.
+	resp, err := a.runner.RunTask(ctx, llmloop.TaskCall{
+		Type:     session.MemoryCompressionTask,
+		PathKey:  fmt.Sprintf("__scan_dedup_batch_%d__", batchIdx),
+		Messages: messages,
 	})
 	if err != nil {
-		rec.SetError(err, time.Since(startTime))
 		fmt.Fprintf(stdout.Writer(), "[ocr] scan dedup failed for batch #%d: %v (keeping originals)\n", batchIdx, err)
 		return
 	}
-	rec.SetResponse(resp, time.Since(startTime))
-	a.runner.RecordUsage(resp.Usage)
 
 	deduped, ok := applyDedupGroups(resp.Content(), batchComments)
 	if !ok {
@@ -768,7 +699,7 @@ func buildDedupCommentsJSON(comments []model.LlmComment) string {
 // when the groups don't cover every input id exactly once (safety: we
 // refuse to silently drop comments we can't account for).
 func applyDedupGroups(rawJSON string, originals []model.LlmComment) ([]model.LlmComment, bool) {
-	stripped := llmloop.StripMarkdownFences(rawJSON)
+	stripped := llm.StripMarkdownFences(rawJSON)
 	stripped = strings.TrimSpace(stripped)
 	if stripped == "" {
 		return nil, false
@@ -826,7 +757,7 @@ func applyDedupGroups(rawJSON string, originals []model.LlmComment) ([]model.Llm
 // "no plan" fallback when the LLM did say something useful but in the
 // wrong shape).
 func formatPlanGuidance(raw string) string {
-	stripped := llmloop.StripMarkdownFences(raw)
+	stripped := llm.StripMarkdownFences(raw)
 	stripped = strings.TrimSpace(stripped)
 	if stripped == "" {
 		return ""
@@ -876,18 +807,13 @@ func formatPlanGuidance(raw string) string {
 // sentinel when planning is disabled so the surrounding section header in
 // the prompt template doesn't dangle.
 func (a *Agent) renderMessages(it model.ScanItem, rule, planGuidance string) []llm.Message {
-	rawMsgs := a.args.Template.MainTask.Messages
-	messages := make([]llm.Message, 0, len(rawMsgs))
-	for _, m := range rawMsgs {
-		content := m.Content
-		content = strings.ReplaceAll(content, "{{plan_guidance}}", planGuidance)
-		content = strings.ReplaceAll(content, "{{current_system_date_time}}", a.currentDate)
-		content = strings.ReplaceAll(content, "{{current_file_path}}", it.Path)
-		content = strings.ReplaceAll(content, "{{system_rule}}", rule)
-		content = strings.ReplaceAll(content, "{{change_files}}", changeFilesScanLiteral)
-		content = strings.ReplaceAll(content, "{{file_content}}", it.Content)
-		content = strings.ReplaceAll(content, "{{requirement_background}}", a.args.Background)
-		messages = append(messages, llm.NewTextMessage(m.Role, content))
-	}
-	return messages
+	return a.args.Template.MainTask.Render(map[string]string{
+		"{{plan_guidance}}":            planGuidance,
+		"{{current_system_date_time}}": a.currentDate,
+		"{{current_file_path}}":        it.Path,
+		"{{system_rule}}":              rule,
+		"{{change_files}}":             changeFilesScanLiteral,
+		"{{file_content}}":             it.Content,
+		"{{requirement_background}}":   a.args.Background,
+	})
 }
