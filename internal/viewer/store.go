@@ -50,6 +50,7 @@ func DiscoverRepos(root string) ([]RepoInfo, error) {
 
 		subEntries, err := os.ReadDir(repoDir)
 		if err != nil {
+			warnSkipped(repoDir, err)
 			continue
 		}
 		for _, se := range subEntries {
@@ -104,9 +105,12 @@ func ListSessions(root, encodedRepo string) ([]SessionSummary, error) {
 			continue
 		}
 		sessionID := strings.TrimSuffix(e.Name(), ".jsonl")
-		s, err := peekSession(filepath.Join(repoDir, e.Name()))
+		sessionPath := filepath.Join(repoDir, e.Name())
+		s, err := peekSession(sessionPath)
 		if err != nil {
-			continue // skip unreadable files
+			// A single corrupt file must not hide every other session.
+			warnSkipped(sessionPath, err)
+			continue
 		}
 		s.SessionID = sessionID
 		summaries = append(summaries, s)
@@ -116,6 +120,13 @@ func ListSessions(root, encodedRepo string) ([]SessionSummary, error) {
 		return summaries[i].Timestamp.After(summaries[j].Timestamp)
 	})
 	return summaries, nil
+}
+
+// warnSkipped reports data the viewer could not read. The viewer intentionally
+// keeps serving whatever it can parse, so failures are surfaced on stderr
+// rather than aborting the listing.
+func warnSkipped(path string, err error) {
+	fmt.Fprintf(os.Stderr, "[ocr viewer] warning: skipping %s: %v\n", path, err)
 }
 
 // peekSession reads only the first and last record of a JSONL file.
@@ -275,10 +286,12 @@ func LoadSession(root, encodedRepo, sessionID string) (*ViewSession, error) {
 	buf := make([]byte, 0, 1024*1024)
 	scanner.Buffer(buf, 10*1024*1024)
 
+	malformed := 0
 	for scanner.Scan() {
 		var rec map[string]any
 		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
-			continue // skip malformed lines
+			malformed++ // a truncated tail is expected for interrupted runs
+			continue
 		}
 		typ, _ := rec["type"].(string)
 
@@ -490,6 +503,10 @@ func LoadSession(root, encodedRepo, sessionID string) (*ViewSession, error) {
 	sort.Slice(vs.Files, func(i, j int) bool {
 		return vs.Files[i].FilePath < vs.Files[j].FilePath
 	})
+
+	if malformed > 0 {
+		warnSkipped(path, fmt.Errorf("%d malformed record(s) skipped", malformed))
+	}
 
 	vs.Summary.SessionID = sessionID
 	return vs, scanner.Err()

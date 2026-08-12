@@ -4,6 +4,7 @@ package telemetry
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -74,14 +75,14 @@ func LoadFromJSON(cfg *Config, configPath string) error {
 		if os.IsNotExist(err) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("read %s: %w", configPath, err)
 	}
 
 	var root struct {
 		Telemetry *telemetrySection `json:"telemetry"`
 	}
 	if err := json.Unmarshal(data, &root); err != nil {
-		return nil // malformed JSON — skip silently
+		return fmt.Errorf("parse %s: %w", configPath, err)
 	}
 	if root.Telemetry == nil {
 		return nil
@@ -110,9 +111,12 @@ func LoadFromJSON(cfg *Config, configPath string) error {
 func ResolveConfig(configPath string) Config {
 	cfg := DefaultConfig()
 
-	// Layer 1: JSON config file
+	// Layer 1: JSON config file. Telemetry must never break a review, so an
+	// unusable config file degrades to defaults with a warning.
 	if configPath != "" {
-		_ = LoadFromJSON(&cfg, configPath)
+		if err := LoadFromJSON(&cfg, configPath); err != nil {
+			fmt.Fprintf(os.Stderr, "[ocr telemetry] warning: ignoring telemetry config: %v\n", err)
+		}
 	}
 
 	// Layer 2: Environment variables (highest priority)

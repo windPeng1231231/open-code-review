@@ -344,7 +344,10 @@ func tryCCEnv(modelOverride string) (ResolvedEndpoint, bool, error) {
 
 // tryShellRC parses ~/.zshrc and ~/.bashrc for ANTHROPIC_* exports.
 func tryShellRC(modelOverride string) (ResolvedEndpoint, bool, error) {
-	files := shellRCFiles()
+	files, err := shellRCFiles()
+	if err != nil {
+		return ResolvedEndpoint{}, false, err
+	}
 	for _, f := range files {
 		ep, ok, err := parseShellRC(f, modelOverride)
 		if err != nil || ok {
@@ -354,10 +357,10 @@ func tryShellRC(modelOverride string) (ResolvedEndpoint, bool, error) {
 	return ResolvedEndpoint{}, false, nil
 }
 
-func shellRCFiles() []string {
+func shellRCFiles() ([]string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("resolve home dir: %w", err)
 	}
 	candidates := []string{
 		filepath.Join(home, ".zshrc"),
@@ -371,7 +374,7 @@ func shellRCFiles() []string {
 			valid = append(valid, f)
 		}
 	}
-	return valid
+	return valid, nil
 }
 
 var exportRe = regexp.MustCompile(`^export\s+(ANTHROPIC_\w+)\s*=\s*(?:"([^"]*)"|'([^']*)'|(.+))\s*$`)
@@ -385,7 +388,11 @@ func stripModelSuffix(model string) string {
 func parseShellRC(path, modelOverride string) (ResolvedEndpoint, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return ResolvedEndpoint{}, false, nil
+		if os.IsNotExist(err) {
+			return ResolvedEndpoint{}, false, nil
+		}
+		// An unreadable rc file is not the same as an absent one.
+		return ResolvedEndpoint{}, false, fmt.Errorf("read %s: %w", path, err)
 	}
 
 	var baseURL, token, model string

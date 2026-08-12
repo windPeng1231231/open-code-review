@@ -241,7 +241,15 @@ func (r *Runner) RunPerFile(ctx context.Context, messages []llm.Message, newPath
 			consecutiveEmptyRounds = 0
 		}
 
-		succeed := r.addNextMessage(ctx, content, calls, results, &messages, newPath)
+		succeed, err := r.addNextMessage(ctx, content, calls, results, &messages, newPath)
+		if err != nil {
+			// A cancelled context makes every later round fail too, so abort
+			// instead of silently reviewing with an unusable conversation.
+			if ctx.Err() != nil {
+				return fmt.Errorf("context compression aborted: %w", err)
+			}
+			r.RecordWarning("memory_compression_failed", newPath, err.Error())
+		}
 		if !succeed {
 			fmt.Fprintf(stdout.Writer(), "[ocr] Context compression exceeded threshold for %s, stopping.\n", newPath)
 			break
@@ -377,8 +385,10 @@ func (r *Runner) executeToolCall(ctx context.Context, newPath string, call llm.T
 // tool responses, applying three-zone compression at the soft (60%) and
 // warning (80%) MaxTokens thresholds. Returns false when even after
 // synchronous compression the conversation is still over the warning
-// threshold — caller should stop the loop in that case.
-func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, toolCalls []llm.ToolCall, results []tool.ToolCallResult, messages *[]llm.Message, filePath string) bool {
+// threshold — caller should stop the loop in that case. A non-nil error
+// reports a failed synchronous compression: the messages are left
+// uncompressed, so the caller decides whether to warn or abort.
+func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, toolCalls []llm.ToolCall, results []tool.ToolCallResult, messages *[]llm.Message, filePath string) (bool, error) {
 	maxAllowed := r.deps.Template.MaxTokens
 	softLimit := int(float64(maxAllowed) * tokenSoftThreshold)
 	warnLimit := int(float64(maxAllowed) * tokenWarningThreshold)
@@ -387,9 +397,10 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 
 	tokenCount := CountMessagesTokens(*messages)
 
+	var compressErr error
 	if tokenCount > warnLimit {
 		r.cancelPendingCompression()
-		*messages, _ = r.runCompression(ctx, *messages, filePath)
+		*messages, compressErr = r.runCompression(ctx, *messages, filePath)
 		tokenCount = CountMessagesTokens(*messages)
 	}
 
@@ -410,10 +421,14 @@ func (r *Runner) addNextMessage(ctx context.Context, assistantContent string, to
 	finalCount := CountMessagesTokens(*messages)
 	if finalCount > warnLimit {
 		r.cancelPendingCompression()
-		*messages, _ = r.runCompression(ctx, *messages, filePath)
+		var err error
+		*messages, err = r.runCompression(ctx, *messages, filePath)
+		if err != nil && compressErr == nil {
+			compressErr = err
+		}
 	}
 
-	return CountMessagesTokens(*messages) < warnLimit
+	return CountMessagesTokens(*messages) < warnLimit, compressErr
 }
 
 // lookupTool returns the provider for a given tool from the registry, or

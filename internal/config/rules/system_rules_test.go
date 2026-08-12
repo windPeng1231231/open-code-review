@@ -573,6 +573,31 @@ func TestNewResolver_ProjectFileMalformed(t *testing.T) {
 	}
 }
 
+func TestNewResolver_ProjectFileInvalidPattern(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cases := map[string]string{
+		"rule path": `{"rules":[{"path":"src/[go","rule":"r"}]}`,
+		"include":   `{"include":["**/[unclosed"]}`,
+		"exclude":   `{"exclude":["vendor/{go"]}`,
+	}
+	for name, content := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			ocrDir := filepath.Join(dir, ".opencodereview")
+			if err := os.MkdirAll(ocrDir, 0o755); err != nil {
+				t.Fatalf("mkdir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(ocrDir, "rule.json"), []byte(content), 0o644); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+
+			if _, _, err := NewResolver(dir, ""); err == nil {
+				t.Error("expected error for invalid glob pattern in rule.json")
+			}
+		})
+	}
+}
+
 func TestFileFilter_IsUserExcluded(t *testing.T) {
 	f := &FileFilter{
 		Exclude: []string{"**/generated/**", "**/*.pb.go", "vendor/**/*.{go,js}"},

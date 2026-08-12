@@ -134,7 +134,9 @@ func (r *Runner) Stream(ctx context.Context, repoDir string, consume func(stdout
 
 	consumeErr := consume(stdoutPipe)
 	if consumeErr != nil {
-		cmd.Process.Kill()
+		// Best effort: the process may already have exited, and consumeErr is
+		// the failure worth reporting either way.
+		_ = cmd.Process.Kill()
 	}
 	waitErr := cmd.Wait()
 

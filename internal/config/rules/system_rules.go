@@ -313,7 +313,7 @@ func buildFileFilter(layers ...*ProjectRule) *FileFilter {
 func loadGlobalRule() (*ProjectRule, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, nil
+		return nil, fmt.Errorf("resolve home dir for global rule: %w", err)
 	}
 	path := filepath.Join(home, ".opencodereview", "rule.json")
 	data, err := os.ReadFile(path)
@@ -327,7 +327,40 @@ func loadGlobalRule() (*ProjectRule, error) {
 	if err := json.Unmarshal(data, &pr); err != nil {
 		return nil, fmt.Errorf("unmarshal global rule: %w", err)
 	}
+	if err := pr.validatePatterns(path); err != nil {
+		return nil, err
+	}
 	return &pr, nil
+}
+
+// validatePatterns rejects malformed globs at load time. doublestar.Match
+// reports a pattern error the callers cannot act on, so an unvalidated bad
+// pattern would simply never match and the rule would be ignored in silence.
+func (pr *ProjectRule) validatePatterns(source string) error {
+	check := func(field, pattern string) error {
+		for _, p := range expandBraces(pattern) {
+			if !doublestar.ValidatePattern(p) {
+				return fmt.Errorf("invalid %s glob pattern %q in %s", field, pattern, source)
+			}
+		}
+		return nil
+	}
+	for _, entry := range pr.Rules {
+		if err := check("rules[].path", entry.Path); err != nil {
+			return err
+		}
+	}
+	for _, pattern := range pr.Include {
+		if err := check("include", pattern); err != nil {
+			return err
+		}
+	}
+	for _, pattern := range pr.Exclude {
+		if err := check("exclude", pattern); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func loadRuleFile(path string) (*ProjectRule, error) {
@@ -338,6 +371,9 @@ func loadRuleFile(path string) (*ProjectRule, error) {
 	var pr ProjectRule
 	if err := json.Unmarshal(data, &pr); err != nil {
 		return nil, fmt.Errorf("unmarshal rule file %s: %w", path, err)
+	}
+	if err := pr.validatePatterns(path); err != nil {
+		return nil, err
 	}
 	return &pr, nil
 }
@@ -354,6 +390,9 @@ func loadProjectRule(repoDir string) (*ProjectRule, error) {
 	var pr ProjectRule
 	if err := json.Unmarshal(data, &pr); err != nil {
 		return nil, fmt.Errorf("unmarshal project rule: %w", err)
+	}
+	if err := pr.validatePatterns(path); err != nil {
+		return nil, err
 	}
 	return &pr, nil
 }

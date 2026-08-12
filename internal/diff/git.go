@@ -12,6 +12,7 @@ import (
 
 	"github.com/open-code-review/open-code-review/internal/gitcmd"
 	"github.com/open-code-review/open-code-review/internal/model"
+	"github.com/open-code-review/open-code-review/internal/stdout"
 	"github.com/open-code-review/open-code-review/internal/vcs"
 )
 
@@ -197,9 +198,15 @@ func (p *Provider) GetDiff(ctx context.Context) ([]model.Diff, error) {
 }
 
 // loadGitignorePatterns reads and parses .gitignore patterns from the repo root.
+// A missing .gitignore simply means "no patterns"; any other read failure is
+// reported because it silently widens the set of reviewed files.
 func (p *Provider) loadGitignorePatterns() []string {
-	data, err := os.ReadFile(filepath.Join(p.repoDir, ".gitignore"))
+	gitignorePath := filepath.Join(p.repoDir, ".gitignore")
+	data, err := os.ReadFile(gitignorePath)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			fmt.Fprintf(stdout.Writer(), "[ocr] WARNING: ignoring %s: %v\n", gitignorePath, err)
+		}
 		return nil
 	}
 	var patterns []string
